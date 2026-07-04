@@ -3160,6 +3160,8 @@ void vrend_set_framebuffer_state(struct vrend_context *ctx,
    GLenum status;
    GLint new_height = -1;
    bool new_fbo_origin_upper_left = false;
+   uint32_t effective_nr_cbufs;
+   bool truncate_cbufs = false;
 
    struct vrend_sub_context *sub_ctx = ctx->sub;
 
@@ -3168,8 +3170,8 @@ void vrend_set_framebuffer_state(struct vrend_context *ctx,
    if (zsurf_handle) {
       zsurf = vrend_object_lookup(sub_ctx->object_hash, zsurf_handle, VIRGL_OBJECT_SURFACE);
       if (!zsurf) {
-         vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_SURFACE, zsurf_handle);
-         return;
+         virgl_warn("Ignoring missing framebuffer z surface %u for context %d\n",
+                    zsurf_handle, ctx->ctx_id);
       }
    } else
       zsurf = NULL;
@@ -3181,22 +3183,33 @@ void vrend_set_framebuffer_state(struct vrend_context *ctx,
 
    old_num = sub_ctx->nr_cbufs;
    sub_ctx->nr_cbufs = nr_cbufs;
+   effective_nr_cbufs = nr_cbufs;
 
    for (uint32_t i = 0; i < nr_cbufs; i++) {
-      if (surf_handle[i] != 0) {
+      if (truncate_cbufs) {
+         surf = NULL;
+      } else if (surf_handle[i] != 0) {
          surf = vrend_object_lookup(sub_ctx->object_hash, surf_handle[i], VIRGL_OBJECT_SURFACE);
          if (!surf) {
-            vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_SURFACE, surf_handle[i]);
-            return;
+            virgl_warn("Ignoring missing framebuffer color surface %u at slot %u for context %d\n",
+                       surf_handle[i], i, ctx->ctx_id);
+            truncate_cbufs = true;
+            effective_nr_cbufs = i;
+            surf = NULL;
          }
-      } else
+      } else {
+         truncate_cbufs = true;
+         effective_nr_cbufs = i;
          surf = NULL;
+      }
 
       if (sub_ctx->surf[i] != surf) {
          vrend_surface_reference(&sub_ctx->surf[i], surf);
          vrend_hw_set_color_surface(sub_ctx, i);
       }
    }
+
+   sub_ctx->nr_cbufs = effective_nr_cbufs;
 
    if (old_num > sub_ctx->nr_cbufs) {
       for (uint32_t i = sub_ctx->nr_cbufs; i < old_num; i++) {
@@ -3222,11 +3235,17 @@ void vrend_set_framebuffer_state(struct vrend_context *ctx,
          }
       }
       if (surf == NULL) {
-         vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_SURFACE, sub_ctx->nr_cbufs);
-         return;
+         virgl_warn("Ignoring framebuffer state with no valid color surface for context %d\n",
+                    ctx->ctx_id);
+         new_height = sub_ctx->zsurf ? u_minify(sub_ctx->zsurf->texture->base.height0,
+                                                sub_ctx->zsurf->level) : 0;
+         new_fbo_origin_upper_left = sub_ctx->zsurf ?
+                                     (sub_ctx->zsurf->texture->y_0_top ? true : false) :
+                                     false;
+      } else {
+         new_height = u_minify(surf->texture->base.height0, surf->level);
+         new_fbo_origin_upper_left = surf->texture->y_0_top ? true : false;
       }
-      new_height = u_minify(surf->texture->base.height0, surf->level);
-      new_fbo_origin_upper_left = surf->texture->y_0_top ? true : false;
    }
 
    if (new_height != -1) {
